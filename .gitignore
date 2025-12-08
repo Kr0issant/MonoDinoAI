@@ -3,7 +3,8 @@
 ##
 ## Get latest from https://github.com/github/gitignore/blob/master/VisualStudio.gitignore
 
-ai/models/*
+ai/models
+.idea
 
 # User-specific files
 *.rsuser
