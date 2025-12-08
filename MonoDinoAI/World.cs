@@ -19,7 +19,6 @@ namespace MonoDinoAI
 
         private static float score = 0f;
         private static float lastScore = 0f;
-        private static bool isJumpNecessary = false;
         private static float[] state;
 
         private static bool crossedOverObstacle = false;
@@ -43,7 +42,7 @@ namespace MonoDinoAI
             if (IsGameOver)
             {
                 framesSinceLastDeath++;
-                if (framesSinceLastDeath > 50)
+                if (framesSinceLastDeath > 50 && !IsGameOverActual)
                 {
                     IsGameOver = false;
                     framesSinceLastDeath = 0;
@@ -83,16 +82,13 @@ namespace MonoDinoAI
 
             state = new float[6] { 1f, 1f, 1f, (Player.VelocityY + 24f) / 48f, (Player.PosY + 140f) / 196f, gameSpeed / maxGameSpeed };
 
-            int i = 0;
-            for (i = 0; i < obstacles.Count; i++)
+            for (int i = 0; i < obstacles.Count; i++)
             {
                 if (obstacles[i].PosX2 > 0)
                 {
                     state[0] = obstacles[i].PosX1 / (SpawnX + spawnWidthMin);
                     state[1] = obstacles[i].Width / spawnWidthMax;
                     state[2] = obstacles[i].Height / spawnHeightMax;
-
-                    isJumpNecessary = state[0] < 0.2f ? true : false;
 
                     if (state[0] > lastObjectPosition) { crossedOverObstacle = true; }
                     lastObjectPosition = state[0];
@@ -118,15 +114,13 @@ namespace MonoDinoAI
         }
         public static float CalculateReward(bool isGameOver, int lastAction)
         {
-            if (isGameOver) { IsGameOverActual = false; return -30f; }
+            if (isGameOver) { IsGameOverActual = false; Console.WriteLine($"Reward: {-100}"); return -100f; }
 
-            float reward = score - lastScore;
+            float reward = 0.05f;
+            
+            if (crossedOverObstacle) { reward += 9.9f; crossedOverObstacle = false; }
 
-            if (reward < 0.01f && reward > -0.01f) { reward = 0.01f; }
-            if (crossedOverObstacle) { reward += 10f; crossedOverObstacle = false; }
-            else if (lastAction == 1 && !isJumpNecessary) { Console.Clear(); Console.WriteLine("Unnecessary Jump" + rng.Next(1, 101).ToString()); reward -= 0.5f; isJumpNecessary = true; }
-
-            //Console.WriteLine($"Reward: {reward}");
+            Console.WriteLine($"Reward: {reward}");
             return reward;
         }
         public static void UpdateLastScore()

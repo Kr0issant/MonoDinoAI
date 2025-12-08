@@ -9,20 +9,22 @@ from flask import Flask, request, jsonify
 import json
 import random
 
-MODEL_NAME = "dummy_v2"
+MODEL_NAME = "dummy_v3"
 
-STATE_SIZE = 6
-ACTION_SIZE = 2  # Jump or Do Nothing
+STATE_SIZE = 6  # Inputs (Distance to next obstacle, Width, Height of next obstacle, Player Y Velocity, Player Y Coordinate, Game Speed)
+ACTION_SIZE = 2  # Outputs (Do Nothing / Jump)
 LEARNING_RATE = 0.0005
 DISCOUNT_FACTOR = 0.99  # How much future rewards matter
 
 epsilon = 1.0
 MIN_EPSILON = 0.05
 DECAY_RATE = 0.9995
+DECAY_FREQUENCY = 10
 
 step_count = 0
 TARGET_UPDATE_FREQUENCY = 2000  # Update target model every N steps
-BATCH_SIZE = 32
+BATCH_SIZE = 128
+MIN_REPLAY_SIZE = 1000  # wait for 1000 frames of data before starting training to avoid overfitting
 
 SAVE_FREQUENCY = 500
 
@@ -102,7 +104,7 @@ def get_action():
         q_values = q_model.predict(state, verbose=0)
         action = np.argmax(q_values[0])  # Use Training Data
 
-    if epsilon > MIN_EPSILON:
+    if step_count % DECAY_FREQUENCY == 0 and epsilon > MIN_EPSILON:
         epsilon *= DECAY_RATE
     
     return str(action)
@@ -122,7 +124,7 @@ def train():
         replay_buffer.pop(0)
     replay_buffer.append((s, a, r, ns, done))
 
-    if len(replay_buffer) >= BATCH_SIZE and step_count % 4 == 0:
+    if len(replay_buffer) >= MIN_REPLAY_SIZE and step_count % 4 == 0:
         train_model(BATCH_SIZE)
     
     if step_count > 0 and step_count % TARGET_UPDATE_FREQUENCY == 0:
@@ -156,7 +158,7 @@ if __name__ == "__main__":
         app.run(host=HOST, port=PORT)
     except KeyboardInterrupt:
         print("\nShutting down server. Attempting to save final weights...")
-        q_model.save_weights(f"models/{MODEL_NAME}.h5")
+        q_model.save_weights(f"models/{MODEL_NAME}.weights.h5")
         with open(f"models/{MODEL_NAME}_epsilon.txt", "w") as F:
             F.write(str(epsilon))
         print("Final weights saved.")
