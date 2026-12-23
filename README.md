@@ -1,8 +1,8 @@
 # MonoDinoAI
 
-A Chrome-Dino-style runner built with **MonoGame (.NET 9)** trained using a **PyTorch Deep Q-Network (DQN)** over **OS-level Windows Shared Memory (Memory-Mapped Files + Win32 Named Events)**.
+A Chrome-Dino-style runner built with **MonoGame (.NET 9)** trained using a **PyTorch Deep Q-Network (DQN)** over **cross-platform Shared Memory (file-backed `mmap`)**.
 
-The project uses a game-agnostic, multi-process vectorized environment architecture (`SubprocVecEnv`-style): Python spawns $N$ isolated headless game processes, steps them in lockstep through zero-copy shared memory, and trains a single batched PyTorch policy.
+The project uses a game-agnostic, multi-process vectorized environment architecture (`SubprocVecEnv`-style): Python spawns $N$ isolated headless game processes, steps them in lockstep through zero-copy shared memory, and trains a single batched PyTorch policy. It has **no OS-specific dependencies** and works on **Windows, Linux, and macOS**.
 
 ---
 
@@ -16,7 +16,7 @@ The project uses a game-agnostic, multi-process vectorized environment architect
                                      │
                   ┌──────────────────▼───────────────────┐
                   │   SharedMemoryVecEnv (ai/shm_env.py) │
-                  │   Windows MMF + Win32 Named Events   │
+                  │   Cross-Platform File-Backed mmap    │
                   └──────┬───────────┬────────────┬──────┘
                          │           │            │
              ┌───────────▼──┐  ┌─────▼────────┐  ┌▼─────────────┐
@@ -26,29 +26,33 @@ The project uses a game-agnostic, multi-process vectorized environment architect
              └──────────────┘  └──────────────┘  └──────────────┘
 ```
 
-- **Training workflow:** Spawns $N$ headless `MonoDinoAI.exe` worker processes (no window or GPU context) running at uncapped CPU speed (~4,000+ env steps/sec with 10 workers), batched into a single PyTorch forward pass per tick.
-- **Inference workflow:** Spawns 1 regular 60 FPS visual `MonoDinoAI.exe` window connected over the same shared-memory interface, running pure greedy inference ($\epsilon = 0$) with the best saved weights.
-- **Manual play:** Running `MonoDinoAI.exe` directly without `--shm` launches a normal playable game (`Space` to jump, `F` for fullscreen, `Esc` to exit).
+- **Training workflow:** Spawns $N$ headless `MonoDinoAI` worker processes (no window or GPU context) running at uncapped CPU speed, batched into a single PyTorch forward pass per tick.
+- **Inference workflow:** Spawns 1 regular 60 FPS visual `MonoDinoAI` window connected over the same shared-memory interface, running pure greedy inference ($\epsilon = 0$) with the best saved weights.
+- **Manual play:** Running `MonoDinoAI` directly without `--shm` launches a normal playable game (`Space` to jump, `F` for fullscreen, `Esc` to exit).
 
 ---
 
 ## Prerequisites
 
-- **OS:** Windows (uses Windows Named Memory-Mapped Files and Win32 Events)
 - **.NET SDK:** .NET 9.0+
 - **Python:** Python 3.10+ with `torch` and `numpy`
 
 ### Setup
 
 1. **Build the C# game (Release recommended for fastest headless training):**
-   ```powershell
+   ```bash
    dotnet build MonoDinoAI/MonoDinoAI.csproj -c Release
    ```
 
-2. **Set up the Python environment (if not already created):**
-   ```powershell
+2. **Set up the Python environment:**
+   ```bash
+   # Windows (PowerShell)
    uv venv ai\.venv --python 3.10
    uv pip install --python ai\.venv\Scripts\python.exe numpy torch --index-url https://download.pytorch.org/whl/cpu
+
+   # Linux / macOS
+   uv venv ai/.venv --python 3.10
+   uv pip install --python ai/.venv/bin/python numpy torch --index-url https://download.pytorch.org/whl/cpu
    ```
    *(CPU PyTorch is recommended here: for a small `6 → 32 → 16 → 2` MLP, CPU avoids GPU kernel launch and transfer overhead.)*
 
@@ -60,15 +64,18 @@ The project uses a game-agnostic, multi-process vectorized environment architect
 
 Runs $N$ headless game processes in parallel, trains the DQN, and saves both the latest checkpoint and the best-performing weights (tracked by rolling 20-episode average reward).
 
-```powershell
-# Train with 10 parallel headless workers (default)
+```bash
+# Windows
 .\ai\.venv\Scripts\python.exe ai\main.py --train --workers 10
 
+# Linux / macOS
+./ai/.venv/bin/python ai/main.py --train --workers 10
+
 # Start fresh (ignore any saved checkpoint) and stop after 200,000 env steps
-.\ai\.venv\Scripts\python.exe ai\main.py --train --workers 10 --steps 200000 --fresh
+python ai/main.py --train --workers 10 --steps 200000 --fresh
 
 # Train under a custom model name
-.\ai\.venv\Scripts\python.exe ai\main.py --train --workers 16 --model dino_v3
+python ai/main.py --train --workers 16 --model dino_v3
 ```
 
 Press `Ctrl+C` at any time to cleanly shut down all worker processes and save the latest checkpoint.
@@ -85,13 +92,16 @@ Press `Ctrl+C` at any time to cleanly shut down all worker processes and save th
 
 Launches a single regular game window and plays using `<model>_best.pt` (falling back to `<model>.pt` if no best checkpoint exists yet) with $\epsilon = 0$ and no weight updates.
 
-```powershell
-# Watch the best weights play
+```bash
+# Windows
 .\ai\.venv\Scripts\python.exe ai\main.py --infer
 
+# Linux / macOS
+./ai/.venv/bin/python ai/main.py --infer
+
 # Watch a specific model or explicit weights file
-.\ai\.venv\Scripts\python.exe ai\main.py --infer --model dino_v3
-.\ai\.venv\Scripts\python.exe ai\main.py --infer --weights ai\models\dummy_v2_best.pt
+python ai/main.py --infer --model dino_v3
+python ai/main.py --infer --weights ai/models/dummy_v2_best.pt
 ```
 
 Close the game window or press `Esc` / `Ctrl+C` to stop.
@@ -107,7 +117,7 @@ Close the game window or press `Esc` / `Ctrl+C` to stop.
 | `--weights PATH` | `None` | Explicit `.pt` file path for `--infer` |
 | `--steps N` | `None` | Stop training after `N` total environment steps (unlimited if omitted) |
 | `--fresh` | `false` | Ignore existing checkpoint and start training from scratch |
-| `--exe PATH` | *(auto)* | Path to `MonoDinoAI.exe` (auto-detects `Release`, then `Debug`) |
+| `--exe PATH` | *(auto)* | Path to `MonoDinoAI` executable or `.dll` (auto-detects `Release`, then `Debug`) |
 
 ---
 
@@ -136,7 +146,9 @@ Close the game window or press `Esc` / `Ctrl+C` to stop.
 
 ## Shared Memory IPC Protocol
 
-This protocol is game-agnostic and can be reused to connect any other Windows game or simulator to `ai/shm_env.py`.
+This protocol is OS-independent and game-agnostic, and can be reused to connect any Windows, Linux, or macOS game/simulator to `ai/shm_env.py`.
+
+- **Backing file:** Created automatically in `/dev/shm` on Linux (RAM-backed tmpfs) or the OS temp directory (`tempfile.gettempdir()`) on Windows/macOS, mapped into RAM via `mmap`, and unlinked on clean shutdown.
 
 ### Memory Layout (Little-Endian)
 Total size: `16 + 64 * num_workers` bytes.
@@ -145,7 +157,7 @@ Total size: `16 + 64 * num_workers` bytes.
 | Offset | Type | Field | Notes |
 | :--- | :--- | :--- | :--- |
 | `0` | `uint32` | `magic` | `0x4D444149` (`"MDAI"`) |
-| `4` | `uint32` | `version` | `1` |
+| `4` | `uint32` | `version` | `2` |
 | `8` | `uint32` | `num_workers` | Number of worker slots ($N$) |
 | `12` | `int32` | `global_command` | `0 = RUN`, `1 = SHUTDOWN` |
 
@@ -162,14 +174,12 @@ Total size: `16 + 64 * num_workers` bytes.
 | `40..63` | `uint8[24]` | padding | — |
 
 ### Synchronization Handshake
-For each worker $i$, two auto-reset Win32 Named Events are created:
-- `<shm_name>_StepReady_<i>` — signaled by Worker $i$ after writing `state`, `reward`, and `done`.
-- `<shm_name>_ActionReady_<i>` — signaled by Python after writing `action` and `command`.
+Synchronization uses standard anonymous OS pipes (`stdin`/`stdout`, 1-byte doorbells) alongside the zero-copy `mmap` buffer—giving kernel-level wakeups, 0% idle CPU usage, and instant EOF detection if a worker exits, with zero OS-specific APIs:
 
-1. Python creates the named Memory-Mapped File and events, then spawns $N$ workers with `--shm <shm_name> --worker-id <i> --num-workers <N>` (plus `--headless` when training).
-2. Each worker writes its initial state and signals `StepReady_<i>`.
-3. Python waits on all `StepReady` events via `WaitForMultipleObjects(..., bWaitAll=True)`, runs batched inference, writes all $N$ actions, and signals all `ActionReady` events.
-4. Each worker wakes up, steps the game by 1 frame, writes `(next_state, reward, done)`, and signals `StepReady_<i>`.
+1. Python creates the file-backed `mmap` and spawns $N$ workers with piped `stdin`/`stdout` (`--shm <path> --worker-id <i> --num-workers <N>`, plus `--headless` when training).
+2. Each worker reserves raw `stdout` for 1-byte IPC doorbells (routing `Console.Out` to `stderr`), writes its initial state to `mmap`, executes a memory barrier, and writes `0x01` to `stdout`.
+3. Python reads 1 byte from each worker's `stdout`, reads all $N$ states directly from the zero-copy NumPy `mmap` view, runs batched inference, writes all $N$ actions to `mmap`, and writes `0x01` to each worker's `stdin`.
+4. Each worker wakes up on `stdin.Read(1)`, steps the game by 1 frame, writes `(next_state, reward, done)` to `mmap`, and writes `0x01` to `stdout`.
 
 ---
 
@@ -180,13 +190,13 @@ MonoDinoAI/
 ├── MonoDinoAI/
 │   ├── Program.cs              # Entry point: CLI parsing, headless worker loop, or visual Game1
 │   ├── Game1.cs                # MonoGame visual loop (inference via SHM or manual play)
-│   ├── SharedMemoryClient.cs   # Windows MemoryMappedFile + EventWaitHandle worker client
+│   ├── SharedMemoryClient.cs   # Cross-platform file-backed MemoryMappedFile worker client
 │   ├── World.cs                # Physics, obstacle spawning, collision, normalization, rewards
 │   ├── Player.cs               # Jump & gravity mechanics
 │   └── Obstacle.cs             # Obstacle geometry & passed-state tracking
 ├── ai/
 │   ├── main.py                 # PyTorch DQN training (--train) and visual inference (--infer)
-│   ├── shm_env.py              # SharedMemoryVecEnv: Windows MMF/Win32 Events + process manager
+│   ├── shm_env.py              # SharedMemoryVecEnv: cross-platform mmap + process manager
 │   └── models/                 # Saved .pt checkpoints and epsilon/score metadata
 └── README.md
 ```
