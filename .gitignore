@@ -6,6 +6,8 @@
 ai/models
 .idea
 
+.venv
+
 # User-specific files
 *.rsuser
 *.suo
