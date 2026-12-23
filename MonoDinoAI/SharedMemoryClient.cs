@@ -8,20 +8,20 @@ namespace MonoDinoAI
     public sealed class SharedMemoryClient : IDisposable
     {
         public const uint Magic = 0x4D444149; // "MDAI"
-        public const uint Version = 2;
+        public const uint Version = 3;
         public const int HeaderSize = 16;
-        public const int SlotSize = 64;
-        public const int StateSize = 6;
+        public const int SlotSize = 192;
+        public const int StateSize = World.StateSize; // 32 floats = 128 bytes
 
         public const int CmdRun = 0;
         public const int CmdShutdown = 1;
 
         private const int GlobalCommandOffset = 12;
-        private const int RewardOffset = 24;
-        private const int DoneOffset = 28;
-        private const int HasTransitionOffset = 29;
-        private const int ActionOffset = 32;
-        private const int CommandOffset = 36;
+        private const int RewardOffset = 128;
+        private const int DoneOffset = 132;
+        private const int HasTransitionOffset = 133;
+        private const int ActionOffset = 136;
+        private const int CommandOffset = 140;
 
         private readonly long _slotOffset;
         private readonly FileStream _fileStream;

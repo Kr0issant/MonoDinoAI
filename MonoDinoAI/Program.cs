@@ -2,7 +2,7 @@ using System;
 using MonoDinoAI;
 
 bool headless = false;
-string shmName = null;
+string shmPath = null;
 int workerId = 0;
 int numWorkers = 1;
 
@@ -14,7 +14,7 @@ for (int i = 0; i < args.Length; i++)
             headless = true;
             break;
         case "--shm" when i + 1 < args.Length:
-            shmName = args[++i];
+            shmPath = args[++i];
             break;
         case "--worker-id" when i + 1 < args.Length:
             workerId = int.Parse(args[++i]);
@@ -27,35 +27,34 @@ for (int i = 0; i < args.Length; i++)
 
 if (headless)
 {
-    if (string.IsNullOrEmpty(shmName))
+    if (string.IsNullOrEmpty(shmPath))
     {
-        Console.Error.WriteLine("Headless mode requires --shm <name>.");
+        Console.Error.WriteLine("Headless mode requires --shm <path>.");
         return 1;
     }
 
     int seed = HashCode.Combine(Environment.TickCount, Environment.ProcessId, workerId);
     World.Initialize(1280f, 720f, seed);
 
-    using var client = new SharedMemoryClient(shmName, workerId, numWorkers);
+    using var client = new SharedMemoryClient(shmPath, workerId, numWorkers);
     client.SendStep(World.GetCurrentState(), 0f, false, hasTransition: false);
 
     while (client.WaitForAction(out int action))
     {
-        bool didJump = (action == 1) && Player.Jump();
-
-        Player.Update();
+        bool actionSucceeded = Player.ApplyAction(action);
+        Player.Update(World.platforms);
         World.Update();
 
         bool isDone = World.IsGameOverActual;
-        float reward = World.CalculateReward(isDone, action, didJump);
+        float reward = World.CalculateReward(isDone, action, actionSucceeded);
         client.SendStep(World.GetCurrentState(), reward, isDone, hasTransition: true);
     }
 
     return 0;
 }
 
-SharedMemoryClient visualClient = !string.IsNullOrEmpty(shmName)
-    ? new SharedMemoryClient(shmName, workerId, numWorkers)
+SharedMemoryClient visualClient = !string.IsNullOrEmpty(shmPath)
+    ? new SharedMemoryClient(shmPath, workerId, numWorkers)
     : null;
 
 using var game = new Game1(visualClient);
