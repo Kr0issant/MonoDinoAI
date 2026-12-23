@@ -29,12 +29,14 @@ namespace MonoDinoAI
             }
         }
 
-        public static void Jump()
+        public static bool Jump()
         {
             if (PosY <= World.GroundY)
             {
                 verticalVelocity = jumpForce;
+                return true;
             }
+            return false;
         }
     }
 }

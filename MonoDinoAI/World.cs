@@ -91,6 +91,7 @@ namespace MonoDinoAI
                         score = 0f;
                         obstacles.Clear();
                         crossedOverObstacle = false;
+                        framesSinceLastSpawn = 0;
                         IsGameOver = true;
                         IsGameOverActual = true;
                         Player.Reset();
@@ -148,22 +149,31 @@ namespace MonoDinoAI
             return (float[])state.Clone();
         }
 
-        public static float CalculateReward(bool isGameOver)
+        public static float CalculateReward(bool isGameOver, int action, bool didJump)
         {
             if (isGameOver)
             {
                 IsGameOverActual = false;
                 crossedOverObstacle = false;
-                if (VerboseLogging) Console.WriteLine("Reward: -100");
-                return -100f;
+                if (VerboseLogging) Console.WriteLine("Reward: -1.0");
+                return -1.0f;
             }
 
-            float reward = 0.05f;
+            float reward = 0.01f;
 
             if (crossedOverObstacle)
             {
-                reward += 9.9f;
+                reward += 1.0f;
                 crossedOverObstacle = false;
+            }
+
+            if (didJump)
+            {
+                reward -= 0.03f;
+            }
+            else if (action == 1)
+            {
+                reward -= 0.005f;
             }
 
             if (VerboseLogging) Console.WriteLine($"Reward: {reward}");

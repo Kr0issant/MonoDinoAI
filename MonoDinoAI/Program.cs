@@ -41,16 +41,13 @@ if (headless)
 
     while (client.WaitForAction(out int action))
     {
-        if (action == 1)
-        {
-            Player.Jump();
-        }
+        bool didJump = (action == 1) && Player.Jump();
 
         Player.Update();
         World.Update();
 
         bool isDone = World.IsGameOverActual;
-        float reward = World.CalculateReward(isDone);
+        float reward = World.CalculateReward(isDone, action, didJump);
         client.SendStep(World.GetCurrentState(), reward, isDone, hasTransition: true);
     }
 

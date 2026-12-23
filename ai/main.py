@@ -115,6 +115,7 @@ def train_step(
 
     optimizer.zero_grad()
     loss.backward()
+    torch.nn.utils.clip_grad_norm_(q_model.parameters(), max_norm=10.0)
     optimizer.step()
     return float(loss.item())
 
@@ -131,7 +132,7 @@ def run_training(
     q_model = DQN().to(device)
     target_model = DQN().to(device)
     optimizer = optim.Adam(q_model.parameters(), lr=LEARNING_RATE)
-    loss_fn = nn.MSELoss()
+    loss_fn = nn.SmoothL1Loss()
     replay_buffer: deque = deque(maxlen=MAX_BUFFER_SIZE)
 
     epsilon = 1.0

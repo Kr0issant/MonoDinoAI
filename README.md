@@ -138,9 +138,11 @@ Close the game window or press `Esc` / `Ctrl+C` to stop.
 - `1` — Jump (effective when on the ground)
 
 ### Rewards
-- `+0.05` per surviving frame
-- `+9.90` bonus when passing an obstacle
-- `-100.0` on collision (resets episode)
+- `+0.01` per surviving frame
+- `+1.00` bonus when passing an obstacle
+- `-1.00` on collision (resets episode)
+- `-0.03` when initiating a jump from the ground (prevents unnecessary bunny-hopping)
+- `-0.005` when outputting Jump while airborne (discourages mid-air button mashing)
 
 ---
 
