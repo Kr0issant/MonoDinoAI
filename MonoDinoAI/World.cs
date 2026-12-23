@@ -5,7 +5,7 @@ namespace MonoDinoAI
 {
     public static class World
     {
-        public const int StateSize = 32;
+        public const int StateSize = 36;
 
         public const int InvincibilityDuration = 300;
         public const int TimeSlowDuration = 300;
@@ -276,8 +276,8 @@ namespace MonoDinoAI
                 {
                     if (InvincibilityTimer > 0)
                     {
-                        // Smash obstacle for bonus!
-                        pendingEventReward += 0.50f * mult;
+                        // Smash obstacle for bonus higher than normal clear!
+                        pendingEventReward += 1.00f;
                         score += 5f * mult;
                         obstacles.RemoveAt(i);
                         continue;
@@ -286,7 +286,7 @@ namespace MonoDinoAI
                     if (HasShield)
                     {
                         HasShield = false;
-                        pendingEventReward += 0.10f;
+                        pendingEventReward += 0.20f;
                         obstacles.RemoveAt(i);
                         continue;
                     }
@@ -304,7 +304,7 @@ namespace MonoDinoAI
                 if (!o.Passed && o.PosX2 <= pLeft)
                 {
                     o.Passed = true;
-                    pendingEventReward += 1.0f * mult;
+                    pendingEventReward += 0.80f;
                     score += 2f * mult;
                 }
 
@@ -359,56 +359,56 @@ namespace MonoDinoAI
             switch (type)
             {
                 case CollectibleType.Coin:
-                    pendingEventReward += 0.25f * mult;
+                    pendingEventReward += 0.15f;
                     score += 3f * mult;
                     break;
 
                 case CollectibleType.JetpackFuel:
                     Player.AddJetpackFuel(90f);
-                    pendingEventReward += 0.40f * mult;
+                    pendingEventReward += 0.25f;
                     score += 5f * mult;
                     break;
 
                 case CollectibleType.Shield:
                     HasShield = true;
-                    pendingEventReward += 0.40f * mult;
+                    pendingEventReward += 0.25f;
                     score += 5f * mult;
                     break;
 
                 case CollectibleType.Invincibility:
                     InvincibilityTimer = InvincibilityDuration;
-                    pendingEventReward += 0.45f * mult;
+                    pendingEventReward += 0.30f;
                     score += 5f * mult;
                     break;
 
                 case CollectibleType.TimeSlow:
                     TimeSlowTimer = TimeSlowDuration;
-                    pendingEventReward += 0.35f * mult;
+                    pendingEventReward += 0.20f;
                     score += 5f * mult;
                     break;
 
                 case CollectibleType.Turbo:
                     TurboTimer = TurboDuration;
-                    pendingEventReward += 0.40f * mult;
+                    pendingEventReward += 0.25f;
                     score += 5f * mult;
                     break;
 
                 case CollectibleType.ScoreMultiplier:
                     MultiplierTimer = MultiplierDuration;
-                    pendingEventReward += 0.45f * mult;
+                    pendingEventReward += 0.25f;
                     score += 5f * mult;
                     break;
 
                 case CollectibleType.GoldRush:
                     GoldRushTimer = GoldRushDuration;
                     goldRushSpawnCounter = 0;
-                    pendingEventReward += 0.45f * mult;
+                    pendingEventReward += 0.30f;
                     score += 5f * mult;
                     break;
 
                 case CollectibleType.Magnet:
                     MagnetTimer = MagnetDuration;
-                    pendingEventReward += 0.40f * mult;
+                    pendingEventReward += 0.25f;
                     score += 5f * mult;
                     break;
             }
@@ -499,39 +499,55 @@ namespace MonoDinoAI
             state[11] = (float)GoldRushTimer / GoldRushDuration;
             state[12] = (float)MagnetTimer / MagnetDuration;
 
-            // Next Obstacle (13..16)
-            state[13] = 1f;
-            state[14] = 0f;
-            state[15] = 0f;
-            state[16] = 0f;
+            // Next 2 Obstacles (13..16 = nearest, 17..20 = 2nd nearest)
+            state[13] = 1f; state[14] = 0f; state[15] = 0f; state[16] = 0f;
+            state[17] = 1f; state[18] = 0f; state[19] = 0f; state[20] = 0f;
             NextObstacleX = SpawnX;
             aerialNearby = false;
 
-            Obstacle nearestObstacle = null;
-            float bestObsDist = float.MaxValue;
+            Obstacle firstObs = null;
+            Obstacle secondObs = null;
+            float firstDist = float.MaxValue;
+            float secondDist = float.MaxValue;
             for (int i = 0; i < obstacles.Count; i++)
             {
                 Obstacle o = obstacles[i];
-                if (o.PosX2 > Player.PosX - Player.HalfWidth && o.PosX1 < bestObsDist)
+                if (o.PosX2 <= Player.PosX - Player.HalfWidth) continue;
+
+                if (o.PosX1 < firstDist)
                 {
-                    bestObsDist = o.PosX1;
-                    nearestObstacle = o;
+                    secondObs = firstObs;
+                    secondDist = firstDist;
+                    firstObs = o;
+                    firstDist = o.PosX1;
+                }
+                else if (o.PosX1 < secondDist)
+                {
+                    secondObs = o;
+                    secondDist = o.PosX1;
                 }
             }
-            if (nearestObstacle != null)
+            if (firstObs != null)
             {
-                state[13] = Math.Clamp(nearestObstacle.PosX1 / maxDist, 0f, 1f);
-                state[14] = Math.Clamp((nearestObstacle.BottomY - groundSurface) / 120f, 0f, 1f);
-                state[15] = Math.Clamp(nearestObstacle.Width / 160f, 0f, 1f);
-                state[16] = Math.Clamp(nearestObstacle.Height / 85f, 0f, 1f);
-                NextObstacleX = nearestObstacle.PosX1;
-                aerialNearby = nearestObstacle.IsAerial && nearestObstacle.PosX1 < 220f;
+                state[13] = Math.Clamp(firstObs.PosX1 / maxDist, 0f, 1f);
+                state[14] = Math.Clamp((firstObs.BottomY - groundSurface) / 120f, 0f, 1f);
+                state[15] = Math.Clamp(firstObs.Width / 160f, 0f, 1f);
+                state[16] = Math.Clamp(firstObs.Height / 85f, 0f, 1f);
+                NextObstacleX = firstObs.PosX1;
+                aerialNearby = firstObs.IsAerial && firstObs.PosX1 < 220f;
+            }
+            if (secondObs != null)
+            {
+                state[17] = Math.Clamp(secondObs.PosX1 / maxDist, 0f, 1f);
+                state[18] = Math.Clamp((secondObs.BottomY - groundSurface) / 120f, 0f, 1f);
+                state[19] = Math.Clamp(secondObs.Width / 160f, 0f, 1f);
+                state[20] = Math.Clamp(secondObs.Height / 85f, 0f, 1f);
             }
 
-            // Next Platform (17..19)
-            state[17] = 1f;
-            state[18] = 0f;
-            state[19] = 0f;
+            // Next Platform (21..23)
+            state[21] = 1f;
+            state[22] = 0f;
+            state[23] = 0f;
 
             Platform nearestPlatform = null;
             float bestPlatDist = float.MaxValue;
@@ -546,15 +562,15 @@ namespace MonoDinoAI
             }
             if (nearestPlatform != null)
             {
-                state[17] = Math.Clamp(nearestPlatform.PosX1 / maxDist, 0f, 1f);
-                state[18] = Math.Clamp((nearestPlatform.TopY - groundSurface) / 200f, 0f, 1f);
-                state[19] = Math.Clamp(nearestPlatform.Width / 280f, 0f, 1f);
+                state[21] = Math.Clamp(nearestPlatform.PosX1 / maxDist, 0f, 1f);
+                state[22] = Math.Clamp((nearestPlatform.TopY - groundSurface) / 200f, 0f, 1f);
+                state[23] = Math.Clamp(nearestPlatform.Width / 280f, 0f, 1f);
             }
 
-            // Next Collectible (20..30: posX, posY + 9 one-hot type flags)
-            state[20] = 1f;
-            state[21] = 0f;
-            for (int k = 22; k <= 30; k++) state[k] = 0f;
+            // Next Collectible (24..34: posX, posY + 9 one-hot type flags)
+            state[24] = 1f;
+            state[25] = 0f;
+            for (int k = 26; k <= 34; k++) state[k] = 0f;
 
             Collectible nearestCollectible = null;
             float bestColDist = float.MaxValue;
@@ -569,13 +585,13 @@ namespace MonoDinoAI
             }
             if (nearestCollectible != null)
             {
-                state[20] = Math.Clamp(nearestCollectible.PosX / maxDist, 0f, 1f);
-                state[21] = Math.Clamp((nearestCollectible.PosY - groundSurface) / 300f, 0f, 1f);
-                state[22 + (int)nearestCollectible.Type] = 1f;
+                state[24] = Math.Clamp(nearestCollectible.PosX / maxDist, 0f, 1f);
+                state[25] = Math.Clamp((nearestCollectible.PosY - groundSurface) / 300f, 0f, 1f);
+                state[26 + (int)nearestCollectible.Type] = 1f;
             }
 
-            // Effective game speed (31)
-            state[31] = Math.Clamp(EffectiveGameSpeed / 30f, 0f, 1f);
+            // Effective game speed (35)
+            state[35] = Math.Clamp(EffectiveGameSpeed / 30f, 0f, 1f);
         }
 
         public static float[] GetCurrentState()
@@ -589,17 +605,17 @@ namespace MonoDinoAI
             {
                 IsGameOverActual = false;
                 pendingEventReward = 0f;
-                if (VerboseLogging) Console.WriteLine("Reward: -1.0");
-                return -1.0f;
+                if (VerboseLogging) Console.WriteLine("Reward: -2.0");
+                return -2.0f;
             }
 
-            float reward = 0.01f * ScoreMultiplier + pendingEventReward;
+            float reward = 0.01f + pendingEventReward;
             pendingEventReward = 0f;
 
             // Gentle action shaping to discourage button mashing
             if (action == 1)
             {
-                reward -= actionSucceeded ? 0.02f : 0.005f;
+                reward -= actionSucceeded ? 0.015f : 0.005f;
             }
             else if (action == 2 && Player.IsDucking && !aerialNearby)
             {
@@ -607,7 +623,7 @@ namespace MonoDinoAI
             }
             else if (action == 3)
             {
-                reward -= 0.005f;
+                reward -= actionSucceeded ? 0.004f : 0.008f;
             }
 
             if (VerboseLogging) Console.WriteLine($"Reward: {reward:F3}");
