@@ -1,7 +1,3 @@
-﻿using System;
-using Microsoft.Xna.Framework;
-using MonoUtils;
-
 namespace MonoDinoAI
 {
     internal static class Player
@@ -14,11 +10,16 @@ namespace MonoDinoAI
         private const float jumpForce = 25f;
         private static float verticalVelocity = 0f;
 
+        public static void Reset()
+        {
+            PosX = 0f;
+            PosY = World.GroundY;
+            verticalVelocity = 0f;
+        }
+
         public static void Update()
         {
-            //Console.WriteLine($"{World.GroundY} | {PosY}");
             verticalVelocity += gravity;
-
             PosY += verticalVelocity;
 
             if (PosY <= World.GroundY)
@@ -27,6 +28,7 @@ namespace MonoDinoAI
                 verticalVelocity = 0f;
             }
         }
+
         public static void Jump()
         {
             if (PosY <= World.GroundY)
