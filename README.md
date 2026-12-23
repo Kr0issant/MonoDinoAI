@@ -1,6 +1,6 @@
 # MonoDinoAI
 
-A Chrome-Dino-style runner built with **MonoGame (.NET 9)** trained using a **PyTorch Deep Q-Network (DQN)** over **cross-platform Shared Memory (file-backed `mmap`)**.
+A Chrome-Dino-style runner built with **MonoGame (.NET 9)** trained using **PyTorch PPO (Proximal Policy Optimization)** over **cross-platform Shared Memory (file-backed `mmap`)**.
 
 The project uses a game-agnostic, multi-process vectorized environment architecture (`SubprocVecEnv`-style): Python spawns $N$ isolated headless game processes, steps them in lockstep through zero-copy shared memory, and trains a single batched PyTorch policy. It has **no OS-specific dependencies** and works on **Windows, Linux, and macOS**.
 
@@ -11,7 +11,7 @@ The project uses a game-agnostic, multi-process vectorized environment architect
 ```text
                   ┌──────────────────────────────────────┐
                   │         Python (ai/main.py)          │
-                  │  PyTorch DQN + Replay Buffer (CPU)   │
+                  │  PyTorch PPO Actor-Critic + GAE      │
                   └──────────────────┬───────────────────┘
                                      │
                   ┌──────────────────▼───────────────────┐
@@ -83,10 +83,8 @@ Press `Ctrl+C` at any time to cleanly shut down all worker processes and save th
 #### Saved Artifacts (`ai/models/`)
 | File | Description |
 | :--- | :--- |
-| `<model>.pt` | Latest model weights (saved periodically & on shutdown; used to resume training) |
-| `<model>_best.pt` | Best model weights by 20-episode rolling average reward (used by `--infer`) |
-| `<model>_epsilon.txt` | Current exploration rate $\epsilon$ for resuming training |
-| `<model>_best_score.txt` | Best rolling average reward recorded so far |
+| `<model>.pt` | Full PPO checkpoint (actor-critic weights, optimizer state, step count, best score) for resuming training |
+| `<model>_best.pt` | Best actor-critic weights by 50-episode rolling average reward (used by `--infer`) |
 
 ### 2. Inference Workflow (Visual 60 FPS)
 
@@ -113,8 +111,9 @@ Close the game window or press `Esc` / `Ctrl+C` to stop.
 | `--train` | *(default)* | Run parallel headless training workflow |
 | `--infer` | `false` | Run single-window visual inference workflow |
 | `--workers N` | `10` | Number of parallel headless game processes (training only) |
-| `--model NAME` | `dino_v3` | Checkpoint filename prefix under `ai/models/` |
+| `--model NAME` | `dino_ppo` | Checkpoint filename prefix under `ai/models/` |
 | `--weights PATH` | `None` | Explicit `.pt` file path for `--infer` |
+| `--stochastic` | `false` | Sample actions stochastically during `--infer` (default is greedy `argmax`) |
 | `--steps N` | `None` | Stop training after `N` total environment steps (unlimited if omitted) |
 | `--fresh` | `false` | Ignore existing checkpoint and start training from scratch |
 | `--exe PATH` | *(auto)* | Path to `MonoDinoAI` executable or `.dll` (auto-detects `Release`, then `Debug`) |
@@ -123,15 +122,16 @@ Close the game window or press `Esc` / `Ctrl+C` to stop.
 
 ## Environment Specification
 
-### Observation Space (`float32[32]`, normalized to `[0, 1]`)
+### Observation Space (`float32[36]`, normalized to `[0, 1]`)
 | Indices | Group | Features |
 | :--- | :--- | :--- |
 | `0..6` | Player (7) | `posY`, `velY`, `isGrounded`, `isDucking`, `canDoubleJump`, `jetpackFuel`, `hasShield` |
 | `7..12` | Active Timers (6) | `invincibility`, `timeSlow`, `turbo`, `scoreMultiplier`, `goldRush`, `magnet` |
-| `13..16` | Next Obstacle (4) | `distX`, `bottomY` (ground vs. aerial), `width`, `height` |
-| `17..19` | Next Platform (3) | `distX`, `topY`, `width` |
-| `20..30` | Next Collectible (11) | `distX`, `posY` + 9 one-hot type flags (`Coin`, `JetpackFuel`, `Shield`, `Invincibility`, `TimeSlow`, `Turbo`, `ScoreMultiplier`, `GoldRush`, `Magnet`) |
-| `31` | World (1) | `effectiveGameSpeed` |
+| `13..16` | Nearest Obstacle (4) | `distX`, `bottomY` (ground vs. aerial), `width`, `height` |
+| `17..20` | 2nd Obstacle (4) | `distX`, `bottomY`, `width`, `height` (lookahead for high-speed planning) |
+| `21..23` | Next Platform (3) | `distX`, `topY`, `width` |
+| `24..34` | Next Collectible (11) | `distX`, `posY` + 9 one-hot type flags (`Coin`, `JetpackFuel`, `Shield`, `Invincibility`, `TimeSlow`, `Turbo`, `ScoreMultiplier`, `GoldRush`, `Magnet`) |
+| `35` | World (1) | `effectiveGameSpeed` |
 
 ### Action Space (`int32`, 4 discrete actions)
 - `0` — Run / Coast
@@ -153,12 +153,13 @@ Close the game window or press `Esc` / `Ctrl+C` to stop.
   8. **Coin Magnet (`MAG`)** — 6s auto-pull of nearby coins and powerups
 
 ### Rewards
-- `+0.01 × mult` per surviving frame
-- `+1.00 × mult` bonus when passing an obstacle
-- `+0.50 × mult` when smashing an obstacle while Invincible (`+0.10` when Shield absorbs a hit)
-- `+0.25 × mult` per Gold Coin, `+0.35..0.45 × mult` per Powerup
-- `-1.00` on fatal collision (resets episode)
-- Small unmultiplied action penalties (`-0.02` jump, `-0.005` mid-air jump/jetpack, `-0.003` unnecessary duck) to discourage button mashing
+*(Game HUD score is multiplied by `2X` / `Turbo`, while RL rewards stay unmultiplied for stable value estimation.)*
+- `+0.01` per surviving frame
+- `+0.80` when passing an obstacle
+- `+1.00` when smashing an obstacle while Invincible (`+0.20` when Shield absorbs a hit)
+- `+0.15` per Gold Coin, `+0.20..0.30` per Powerup
+- `-2.00` on fatal collision (resets episode)
+- Small action penalties (`-0.015` jump, `-0.005` mid-air jump, `-0.004` jetpack, `-0.008` empty jetpack, `-0.003` unnecessary duck) to discourage button mashing
 
 ---
 
@@ -175,21 +176,21 @@ Total size: `16 + 192 * num_workers` bytes.
 | Offset | Type | Field | Notes |
 | :--- | :--- | :--- | :--- |
 | `0` | `uint32` | `magic` | `0x4D444149` (`"MDAI"`) |
-| `4` | `uint32` | `version` | `3` |
+| `4` | `uint32` | `version` | `4` |
 | `8` | `uint32` | `num_workers` | Number of worker slots ($N$) |
 | `12` | `int32` | `global_command` | `0 = RUN`, `1 = SHUTDOWN` |
 
 **Worker Slot $i$ (192 bytes, offset `16 + i * 192`, cache-line aligned):**
 | Rel. Offset | Type | Field | Writer |
 | :--- | :--- | :--- | :--- |
-| `0..127` | `float32[32]` | `state` | Worker $i$ |
-| `128..131` | `float32` | `reward` | Worker $i$ |
-| `132` | `uint8` | `done` | Worker $i$ |
-| `133` | `uint8` | `has_transition` | Worker $i$ (`0` on reset, `1` on step) |
-| `134..135` | `uint8[2]` | padding | — |
-| `136..139` | `int32` | `action` | Python |
-| `140..143` | `int32` | `command` | Python (`0 = RUN`, `1 = SHUTDOWN`) |
-| `144..191` | `uint8[48]` | padding | — |
+| `0..143` | `float32[36]` | `state` | Worker $i$ |
+| `144..147` | `float32` | `reward` | Worker $i$ |
+| `148` | `uint8` | `done` | Worker $i$ |
+| `149` | `uint8` | `has_transition` | Worker $i$ (`0` on reset, `1` on step) |
+| `150..151` | `uint8[2]` | padding | — |
+| `152..155` | `int32` | `action` | Python |
+| `156..159` | `int32` | `command` | Python (`0 = RUN`, `1 = SHUTDOWN`) |
+| `160..191` | `uint8[32]` | padding | — |
 
 ### Synchronization Handshake
 Synchronization uses standard anonymous OS pipes (`stdin`/`stdout`, 1-byte doorbells) alongside the zero-copy `mmap` buffer—giving kernel-level wakeups, 0% idle CPU usage, and instant EOF detection if a worker exits, with zero OS-specific APIs:

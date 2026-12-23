@@ -10,10 +10,10 @@ from typing import Optional
 import numpy as np
 
 MAGIC = 0x4D444149  # "MDAI"
-VERSION = 3
+VERSION = 4
 HEADER_SIZE = 16
 SLOT_SIZE = 192
-STATE_SIZE = 32
+STATE_SIZE = 36
 
 CMD_RUN = 0
 CMD_SHUTDOWN = 1
@@ -25,14 +25,14 @@ class WorkerExitedError(RuntimeError):
 
 SLOT_DTYPE = np.dtype(
     [
-        ("state", "<f4", (STATE_SIZE,)),  # offset 0..127
-        ("reward", "<f4"),                # offset 128..131
-        ("done", "u1"),                   # offset 132
-        ("has_transition", "u1"),         # offset 133
-        ("_pad0", "u1", (2,)),            # offset 134..135
-        ("action", "<i4"),                # offset 136..139
-        ("command", "<i4"),               # offset 140..143
-        ("_pad1", "u1", (48,)),           # offset 144..191
+        ("state", "<f4", (STATE_SIZE,)),  # offset 0..143
+        ("reward", "<f4"),                # offset 144..147
+        ("done", "u1"),                   # offset 148
+        ("has_transition", "u1"),         # offset 149
+        ("_pad0", "u1", (2,)),            # offset 150..151
+        ("action", "<i4"),                # offset 152..155
+        ("command", "<i4"),               # offset 156..159
+        ("_pad1", "u1", (32,)),           # offset 160..191
     ]
 )
 assert SLOT_DTYPE.itemsize == SLOT_SIZE
