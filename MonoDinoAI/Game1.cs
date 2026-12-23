@@ -1,4 +1,4 @@
-﻿using Microsoft.Xna.Framework;
+using Microsoft.Xna.Framework;
 using Microsoft.Xna.Framework.Graphics;
 using Microsoft.Xna.Framework.Input;
 using MonoUtils;
@@ -6,38 +6,30 @@ using MonoUtils.Graphics;
 using MonoUtils.Input;
 using MonoUtils.Utility;
 using System;
-using System.Security.Cryptography;
-using System.Threading;
-using System.Threading.Tasks;
-using static System.Net.Mime.MediaTypeNames;
 
 namespace MonoDinoAI
 {
     public class Game1 : Game
     {
-        private GraphicsDeviceManager graphics;
+        private readonly GraphicsDeviceManager graphics;
         private Sprites sprites;
         private SpriteFont font;
         private Shapes shapes;
         private Camera camera;
         private Screen screen;
-        private UtilsKeyboard keyboard = new UtilsKeyboard();
-        private UtilsMouse mouse = new UtilsMouse();
+        private readonly UtilsKeyboard keyboard = new UtilsKeyboard();
+        private readonly UtilsMouse mouse = new UtilsMouse();
 
         private float screenWidthByTwo;
         private float screenHeightByTwo;
         private float screenHeightByFour;
 
-        private AgentClient agentClient;
-
-        private bool waitingForAction = false;
-        private int frameCount = 0;
-        private const int decisionSkipFrames = 4;
-
+        private readonly SharedMemoryClient shmClient;
         private Texture2D smileyTexture;
 
-        public Game1()
+        public Game1(SharedMemoryClient shmClient = null)
         {
+            this.shmClient = shmClient;
             graphics = new GraphicsDeviceManager(this);
             graphics.SynchronizeWithVerticalRetrace = true;
             Content.RootDirectory = "Content";
@@ -56,16 +48,17 @@ namespace MonoDinoAI
             screen = new Screen(this, 1280, 720);
             camera = new Camera(screen);
 
-            screenWidthByTwo = screen.Width / 2;
-            screenHeightByTwo = screen.Height / 2;
-            screenHeightByFour = screen.Height / 4;
+            screenWidthByTwo = screen.Width / 2f;
+            screenHeightByTwo = screen.Height / 2f;
+            screenHeightByFour = screen.Height / 4f;
 
-            World.GroundY = -screenHeightByFour + 40;
-            World.SpawnX = screenWidthByTwo + 20f;
-            Player.PosX = 0;
-            Player.PosY = World.GroundY;
+            World.Initialize(screen.Width, screen.Height);
 
-            agentClient = new AgentClient();
+            if (shmClient != null)
+            {
+                Window.Title = "MonoDinoAI - Inference";
+                shmClient.SendStep(World.GetCurrentState(), 0f, false, hasTransition: false);
+            }
 
             base.Initialize();
         }
@@ -82,32 +75,61 @@ namespace MonoDinoAI
             keyboard.Update();
             mouse.Update();
 
-            if (keyboard.IsKeyClicked(Keys.Escape)) { this.Exit(); }
-            if (keyboard.IsKeyClicked(Keys.F)) { this.screen.ToggleFullScreen(this.graphics); }
-
-            if (keyboard.IsKeyClicked(Keys.Space)) { Player.Jump(); }
-
-            int actionToExecute = Interlocked.Exchange(ref agentClient.PendingAction, 0);
-            if (actionToExecute == 1) { Player.Jump(); }
-
-            Player.Update();
-            World.Update();
-
-            if (!agentClient.IsAgentThinking && ++frameCount == decisionSkipFrames)
+            if (keyboard.IsKeyClicked(Keys.Escape))
             {
-                agentClient.StartAgentDecisionTask();
-                frameCount = 0;
+                this.Exit();
+                return;
+            }
+            if (keyboard.IsKeyClicked(Keys.F))
+            {
+                this.screen.ToggleFullScreen(this.graphics);
+            }
+
+            if (shmClient != null)
+            {
+                if (!shmClient.WaitForAction(out int action))
+                {
+                    this.Exit();
+                    return;
+                }
+
+                if (action == 1)
+                {
+                    Player.Jump();
+                }
+
+                Player.Update();
+                World.Update();
+
+                bool isDone = World.IsGameOverActual;
+                float reward = World.CalculateReward(isDone);
+                shmClient.SendStep(World.GetCurrentState(), reward, isDone, hasTransition: true);
+            }
+            else
+            {
+                if (keyboard.IsKeyClicked(Keys.Space))
+                {
+                    Player.Jump();
+                }
+
+                Player.Update();
+                World.Update();
             }
 
             base.Update(gameTime);
+        }
+
+        protected override void OnExiting(object sender, ExitingEventArgs args)
+        {
+            shmClient?.RequestShutdown();
+            shmClient?.Dispose();
+            base.OnExiting(sender, args);
         }
 
         protected override void Draw(GameTime gameTime)
         {
             screen.Set();
             GraphicsDevice.Clear(Color.CornflowerBlue);
-
-            Viewport vp = GraphicsDevice.Viewport;
 
             sprites.Begin(camera, false);
             sprites.Draw(smileyTexture, null, new Vector2(8, 8), new Vector2(0, Player.PosY), 0, new Vector2(5f, 5f), Color.White);
@@ -118,7 +140,6 @@ namespace MonoDinoAI
 
             shapes.Begin(camera);
             shapes.DrawRectangle(-screenWidthByTwo, -screenHeightByTwo, screen.Width, screenHeightByFour, Color.SaddleBrown);
-            //Console.WriteLine(World.NextObstacleXNormalized);
             shapes.DrawLine(new Vector2(0, World.GroundY - 50f), new Vector2(World.NextObstacleX, World.GroundY - 50f), 5f, Color.Blue);
             foreach (Obstacle obstacle in World.obstacles)
             {
