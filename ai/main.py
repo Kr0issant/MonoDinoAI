@@ -1,164 +1,340 @@
+import argparse
 import os
-os.environ['TF_ENABLE_ONEDNN_OPTS'] = '0'  # Disable tensorflow warning
-
-import tensorflow as tf
-from tensorflow.keras.models import Sequential
-from tensorflow.keras.layers import Dense
-import numpy as np
-from flask import Flask, request, jsonify
-import json
 import random
+import time
+from collections import deque
+from typing import Optional
 
-MODEL_NAME = "dummy_v3"
+import numpy as np
+import torch
+import torch.nn as nn
+import torch.optim as optim
 
-STATE_SIZE = 6  # Inputs (Distance to next obstacle, Width, Height of next obstacle, Player Y Velocity, Player Y Coordinate, Game Speed)
-ACTION_SIZE = 2  # Outputs (Do Nothing / Jump)
+from shm_env import STATE_SIZE, SharedMemoryVecEnv, WorkerExitedError, find_game_executable
+
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+PROJECT_ROOT = os.path.dirname(SCRIPT_DIR)
+MODELS_DIR = os.path.join(SCRIPT_DIR, "models")
+
+ACTION_SIZE = 2  # 0: Do Nothing, 1: Jump
 LEARNING_RATE = 0.0005
-DISCOUNT_FACTOR = 0.99  # How much future rewards matter
+DISCOUNT_FACTOR = 0.99
 
-epsilon = 1.0
 MIN_EPSILON = 0.05
 DECAY_RATE = 0.9995
 DECAY_FREQUENCY = 10
 
-step_count = 0
-TARGET_UPDATE_FREQUENCY = 2000  # Update target model every N steps
+TRAIN_FREQUENCY = 16
+TARGET_UPDATE_FREQUENCY = 2000
 BATCH_SIZE = 128
-MIN_REPLAY_SIZE = 1000  # wait for 1000 frames of data before starting training to avoid overfitting
+MIN_REPLAY_SIZE = 1000
+MAX_BUFFER_SIZE = 50000
+SAVE_FREQUENCY = 5000
+LOG_FREQUENCY = 2000
+BEST_AVG_WINDOW = 20
 
-SAVE_FREQUENCY = 500
-
-def build_model():
-    model = Sequential([
-        Dense(32, activation="relu", input_shape=(STATE_SIZE,)),
-        Dense(16, activation="relu"),
-        Dense(ACTION_SIZE, activation="linear")
-    ])
-    model.compile(optimizer=tf.keras.optimizers.Adam(learning_rate=LEARNING_RATE), loss="mse")
-    return model
-
-def train_model(batch_size):
-    if len(replay_buffer) < batch_size:
-        return
-    
-    indices = np.random.choice(len(replay_buffer), batch_size, replace=False)
-    batch = [replay_buffer[i] for i in indices]
-
-    states = np.array([x[0] for x in batch])
-    actions = np.array([x[1] for x in batch])
-    rewards = np.array([x[2] for x in batch])
-    next_states = np.array([x[3] for x in batch])
-    dones = np.array([x[4] for x in batch])
-
-    current_q_values = q_model.predict(states, verbose=0)
-    next_q_values = target_model.predict(next_states, verbose=0)
-    max_next_q = np.amax(next_q_values, axis=1)
-
-    target_q_values = rewards + DISCOUNT_FACTOR * max_next_q * (1 - dones)
-
-    for i in range(batch_size):
-        current_q_values[i, actions[i]] = target_q_values[i]
-
-    q_model.fit(states, current_q_values, epochs=1, verbose=0)
+device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
 
-q_model = build_model()
-target_model = build_model()
+class DQN(nn.Module):
+    def __init__(self, state_size: int = STATE_SIZE, action_size: int = ACTION_SIZE):
+        super().__init__()
+        self.net = nn.Sequential(
+            nn.Linear(state_size, 32),
+            nn.ReLU(),
+            nn.Linear(32, 16),
+            nn.ReLU(),
+            nn.Linear(16, action_size),
+        )
 
-if os.path.exists(f"models/{MODEL_NAME}.weights.h5"):
-    print(f"Loading previous weights from {MODEL_NAME}...")
-    try:
-        q_model.load_weights(f"models/{MODEL_NAME}.weights.h5")
-        target_model.set_weights(q_model.get_weights())
-        print("Weights loaded successfully.")
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.net(x)
+
+
+def checkpoint_paths(model_name: str) -> dict[str, str]:
+    return {
+        "latest": os.path.join(MODELS_DIR, f"{model_name}.pt"),
+        "best": os.path.join(MODELS_DIR, f"{model_name}_best.pt"),
+        "epsilon": os.path.join(MODELS_DIR, f"{model_name}_epsilon.txt"),
+        "best_score": os.path.join(MODELS_DIR, f"{model_name}_best_score.txt"),
+    }
+
+
+def atomic_save_weights(model: nn.Module, path: str) -> None:
+    os.makedirs(MODELS_DIR, exist_ok=True)
+    tmp_path = path + ".tmp"
+    torch.save(model.state_dict(), tmp_path)
+    os.replace(tmp_path, path)
+
+
+def atomic_save_text(value: str, path: str) -> None:
+    os.makedirs(MODELS_DIR, exist_ok=True)
+    tmp_path = path + ".tmp"
+    with open(tmp_path, "w", encoding="utf-8") as f:
+        f.write(value)
+    os.replace(tmp_path, path)
+
+
+def select_actions_batched(q_model: DQN, states: np.ndarray, epsilon: float) -> np.ndarray:
+    num_workers = states.shape[0]
+    with torch.no_grad():
+        state_tensor = torch.from_numpy(states).to(device=device, dtype=torch.float32)
+        q_values = q_model(state_tensor)
+        actions = torch.argmax(q_values, dim=1).cpu().numpy().astype(np.int32)
+
+    if epsilon > 0.0:
+        explore_mask = np.random.random(num_workers) <= epsilon
+        if np.any(explore_mask):
+            actions[explore_mask] = np.random.randint(0, ACTION_SIZE, size=int(explore_mask.sum()))
+
+    return actions
+
+
+def train_step(
+    q_model: DQN,
+    target_model: DQN,
+    optimizer: optim.Optimizer,
+    loss_fn: nn.Module,
+    replay_buffer: deque,
+    batch_size: int,
+) -> float:
+    batch = random.sample(replay_buffer, batch_size)
+
+    states = torch.tensor(np.array([x[0] for x in batch]), dtype=torch.float32, device=device)
+    actions = torch.tensor([x[1] for x in batch], dtype=torch.int64, device=device).unsqueeze(1)
+    rewards = torch.tensor([x[2] for x in batch], dtype=torch.float32, device=device)
+    next_states = torch.tensor(np.array([x[3] for x in batch]), dtype=torch.float32, device=device)
+    dones = torch.tensor([x[4] for x in batch], dtype=torch.float32, device=device)
+
+    current_q = q_model(states).gather(1, actions).squeeze(1)
+    with torch.no_grad():
+        max_next_q = target_model(next_states).max(dim=1).values
+        target_q = rewards + DISCOUNT_FACTOR * max_next_q * (1.0 - dones)
+
+    loss = loss_fn(current_q, target_q)
+
+    optimizer.zero_grad()
+    loss.backward()
+    optimizer.step()
+    return float(loss.item())
+
+
+def run_training(
+    exe_path: str,
+    model_name: str,
+    num_workers: int,
+    max_steps: Optional[int],
+    fresh: bool,
+) -> None:
+    paths = checkpoint_paths(model_name)
+
+    q_model = DQN().to(device)
+    target_model = DQN().to(device)
+    optimizer = optim.Adam(q_model.parameters(), lr=LEARNING_RATE)
+    loss_fn = nn.MSELoss()
+    replay_buffer: deque = deque(maxlen=MAX_BUFFER_SIZE)
+
+    epsilon = 1.0
+    best_avg_reward = float("-inf")
+
+    if not fresh and os.path.exists(paths["latest"]):
+        print(f"Loading checkpoint from {paths['latest']}...")
+        state_dict = torch.load(paths["latest"], map_location=device, weights_only=True)
+        q_model.load_state_dict(state_dict)
+
+        if os.path.exists(paths["epsilon"]):
+            try:
+                with open(paths["epsilon"], "r", encoding="utf-8") as f:
+                    epsilon = float(f.read().strip())
+            except (OSError, ValueError):
+                pass
+
+        if os.path.exists(paths["best_score"]):
+            try:
+                with open(paths["best_score"], "r", encoding="utf-8") as f:
+                    best_avg_reward = float(f.read().strip())
+            except (OSError, ValueError):
+                pass
+
+        print(f"Resumed (epsilon={epsilon:.4f}, best_avg_reward={best_avg_reward:.2f}).")
+    else:
+        print("Starting fresh training.")
+
+    target_model.load_state_dict(q_model.state_dict())
+    target_model.eval()
+
+    episode_rewards = np.zeros(num_workers, dtype=np.float32)
+    recent_episode_rewards: deque[float] = deque(maxlen=BEST_AVG_WINDOW)
+    completed_episodes = 0
+
+    env_steps = 0
+    grad_steps = 0
+    last_loss = 0.0
+    last_log_step = 0
+    last_save_step = 0
+    last_target_step = 0
+    last_decay_step = 0
+    last_train_step = 0
+
+    print(
+        f"Starting headless training: workers={num_workers}, model={model_name}, "
+        f"device={device}, exe={exe_path}"
+    )
+
+    with SharedMemoryVecEnv(exe_path=exe_path, num_workers=num_workers, headless=True) as env:
+        states = env.reset()
+        start_time = time.perf_counter()
+        last_log_time = start_time
 
         try:
-            with open(f"models/{MODEL_NAME}_epsilon.txt", "r") as F:
-                epsilon = float(F.read().strip())
-                print("Model epsilon loaded successfully.")
-        except:
-            print("Error loading model epsilon. Starting at 1.0")
-        
-    except Exception as e:
-        print(f"Error loading weights: {e}. Starting fresh.")
-else:
-    print("No saved weights found. Starting fresh training.")
-    target_model.set_weights(q_model.get_weights())
+            while max_steps is None or env_steps < max_steps:
+                actions = select_actions_batched(q_model, states, epsilon)
+                next_states, rewards, dones = env.step(actions)
 
-replay_buffer = []
-MAX_BUFFER_SIZE = 10000
+                for i in range(num_workers):
+                    replay_buffer.append(
+                        (states[i], int(actions[i]), float(rewards[i]), next_states[i], bool(dones[i]))
+                    )
+                    episode_rewards[i] += rewards[i]
+                    if dones[i]:
+                        recent_episode_rewards.append(float(episode_rewards[i]))
+                        episode_rewards[i] = 0.0
+                        completed_episodes += 1
 
-app = Flask(__name__)
-HOST = "0.0.0.0"
-PORT = 5000
+                        if len(recent_episode_rewards) >= BEST_AVG_WINDOW:
+                            avg_r = float(np.mean(recent_episode_rewards))
+                            if avg_r > best_avg_reward:
+                                best_avg_reward = avg_r
+                                atomic_save_weights(q_model, paths["best"])
+                                atomic_save_text(f"{best_avg_reward:.4f}", paths["best_score"])
+                                print(
+                                    f"*** New best model saved! avg_reward({BEST_AVG_WINDOW})="
+                                    f"{best_avg_reward:.2f} at {env_steps} steps ***"
+                                )
 
-@app.route("/get_action", methods=["POST"])
-def get_action():
-    global epsilon
-    data = request.json
-    state = np.array(data["State"]).reshape(1, STATE_SIZE)
+                states = next_states
+                env_steps += num_workers
 
-    if np.random.rand() <= epsilon:
-        action = random.choice([0, 1])  # Exploration
+                if env_steps - last_decay_step >= DECAY_FREQUENCY and epsilon > MIN_EPSILON:
+                    decays = (env_steps - last_decay_step) // DECAY_FREQUENCY
+                    epsilon = max(MIN_EPSILON, epsilon * (DECAY_RATE ** decays))
+                    last_decay_step += decays * DECAY_FREQUENCY
+
+                if len(replay_buffer) >= MIN_REPLAY_SIZE and env_steps - last_train_step >= TRAIN_FREQUENCY:
+                    updates = (env_steps - last_train_step) // TRAIN_FREQUENCY
+                    for _ in range(updates):
+                        last_loss = train_step(
+                            q_model, target_model, optimizer, loss_fn, replay_buffer, BATCH_SIZE
+                        )
+                        grad_steps += 1
+                    last_train_step += updates * TRAIN_FREQUENCY
+
+                if env_steps - last_target_step >= TARGET_UPDATE_FREQUENCY:
+                    target_model.load_state_dict(q_model.state_dict())
+                    last_target_step = env_steps
+
+                if env_steps - last_save_step >= SAVE_FREQUENCY:
+                    atomic_save_weights(q_model, paths["latest"])
+                    atomic_save_text(str(epsilon), paths["epsilon"])
+                    last_save_step = env_steps
+
+                if env_steps - last_log_step >= LOG_FREQUENCY:
+                    now = time.perf_counter()
+                    sps = (env_steps - last_log_step) / max(now - last_log_time, 1e-6)
+                    avg_r = float(np.mean(recent_episode_rewards)) if recent_episode_rewards else 0.0
+                    print(
+                        f"steps={env_steps:>8d} | sps={sps:>7.0f} | eps={epsilon:.4f} | "
+                        f"episodes={completed_episodes:>5d} | avg_r={avg_r:>7.2f} | "
+                        f"best_r={best_avg_reward:>7.2f} | loss={last_loss:.4f} | grad={grad_steps}"
+                    )
+                    last_log_step = env_steps
+                    last_log_time = now
+
+        except KeyboardInterrupt:
+            print("\nTraining interrupted by user. Saving final checkpoint...")
+        except WorkerExitedError as e:
+            print(f"\nWorker exited unexpectedly ({e}). Saving checkpoint...")
+        finally:
+            atomic_save_weights(q_model, paths["latest"])
+            atomic_save_text(str(epsilon), paths["epsilon"])
+            if not os.path.exists(paths["best"]):
+                atomic_save_weights(q_model, paths["best"])
+            elapsed = time.perf_counter() - start_time
+            print(
+                f"Saved latest weights to {paths['latest']} "
+                f"(total_steps={env_steps}, elapsed={elapsed:.1f}s)."
+            )
+
+
+def run_inference(exe_path: str, model_name: str, weights_path: Optional[str]) -> None:
+    paths = checkpoint_paths(model_name)
+
+    if weights_path:
+        selected_weights = weights_path
+    elif os.path.exists(paths["best"]):
+        selected_weights = paths["best"]
+    elif os.path.exists(paths["latest"]):
+        selected_weights = paths["latest"]
+        print(f"Best weights not found; falling back to latest weights: {selected_weights}")
     else:
-        q_values = q_model.predict(state, verbose=0)
-        action = np.argmax(q_values[0])  # Use Training Data
+        raise FileNotFoundError(
+            f"No trained weights found for '{model_name}' in {MODELS_DIR}. "
+            "Run training first: python ai/main.py --train"
+        )
 
-    if step_count % DECAY_FREQUENCY == 0 and epsilon > MIN_EPSILON:
-        epsilon *= DECAY_RATE
-    
-    return str(action)
+    q_model = DQN().to(device)
+    state_dict = torch.load(selected_weights, map_location=device, weights_only=True)
+    q_model.load_state_dict(state_dict)
+    q_model.eval()
 
-@app.route("/train", methods=["POST"])
-def train():
-    global step_count
-    data = request.json
+    print(f"Starting inference workflow: weights={selected_weights}, device={device}")
+    print("Close the game window or press Escape / Ctrl+C to stop.")
 
-    s = np.array(data["OldState"])
-    a = data["Action"]
-    r = data["Reward"]
-    ns = np.array(data["NewState"])
-    done = data["IsDone"]
+    episode_reward = 0.0
+    episodes = 0
 
-    if len(replay_buffer) >= MAX_BUFFER_SIZE:
-        replay_buffer.pop(0)
-    replay_buffer.append((s, a, r, ns, done))
+    with SharedMemoryVecEnv(exe_path=exe_path, num_workers=1, headless=False) as env:
+        try:
+            states = env.reset()
+            while True:
+                actions = select_actions_batched(q_model, states, epsilon=0.0)
+                states, rewards, dones = env.step(actions)
+                episode_reward += float(rewards[0])
 
-    if len(replay_buffer) >= MIN_REPLAY_SIZE and step_count % 4 == 0:
-        train_model(BATCH_SIZE)
-    
-    if step_count > 0 and step_count % TARGET_UPDATE_FREQUENCY == 0:
-        target_model.set_weights(q_model.get_weights())
-        print(f"--- Target Model Updated at Step {step_count} ---")
+                if dones[0]:
+                    episodes += 1
+                    print(f"[Inference] Episode {episodes} finished | total_reward={episode_reward:.2f}")
+                    episode_reward = 0.0
+        except (KeyboardInterrupt, WorkerExitedError):
+            print("\nInference stopped.")
 
-    if step_count > 0 and step_count % SAVE_FREQUENCY == 0:
-        q_model.save_weights(f"models/{MODEL_NAME}.weights.h5")
 
-        with open(f"models/{MODEL_NAME}_epsilon.txt", "w") as F:
-            F.write(str(epsilon))
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="MonoDinoAI PyTorch DQN (Shared Memory IPC)")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--train", action="store_true", help="Run parallel headless training (default)")
+    mode.add_argument("--infer", action="store_true", help="Run visual inference with best weights")
 
-        print(f"--- Model Weights saved to \"models/{MODEL_NAME}.weights.h5\" ---")
-    
-    step_count += 1
-    return jsonify({"status": "received"})
+    parser.add_argument("--workers", type=int, default=10, help="Number of parallel headless workers (default: 10)")
+    parser.add_argument("--model", type=str, default="dummy_v2", help="Model name prefix (default: dummy_v2)")
+    parser.add_argument("--weights", type=str, default=None, help="Explicit .pt weights path for --infer")
+    parser.add_argument("--steps", type=int, default=None, help="Stop training after N total env steps")
+    parser.add_argument("--fresh", action="store_true", help="Ignore existing checkpoint and train from scratch")
+    parser.add_argument("--exe", type=str, default=None, help="Path to MonoDinoAI.exe (auto-detected if omitted)")
+    return parser.parse_args()
 
-@app.route("/save", methods=["POST"])
-def save():
-    q_model.save_weights(f"models/{MODEL_NAME}.weights.h5")
-
-    with open(f"models/{MODEL_NAME}_epsilon.txt", "w") as F:
-        F.write(str(epsilon))
-
-    print(f"--- Model Weights saved to \"models/{MODEL_NAME}.weights.h5\" ---")
-    return jsonify({"status": "saved"})
 
 if __name__ == "__main__":
-    try:
-        print(f"Starting Flask server on {HOST}:{PORT}")
-        app.run(host=HOST, port=PORT)
-    except KeyboardInterrupt:
-        print("\nShutting down server. Attempting to save final weights...")
-        q_model.save_weights(f"models/{MODEL_NAME}.weights.h5")
-        with open(f"models/{MODEL_NAME}_epsilon.txt", "w") as F:
-            F.write(str(epsilon))
-        print("Final weights saved.")
+    args = parse_args()
+    exe_path = args.exe or find_game_executable(PROJECT_ROOT)
+
+    if args.infer:
+        run_inference(exe_path=exe_path, model_name=args.model, weights_path=args.weights)
+    else:
+        run_training(
+            exe_path=exe_path,
+            model_name=args.model,
+            num_workers=args.workers,
+            max_steps=args.steps,
+            fresh=args.fresh,
+        )
