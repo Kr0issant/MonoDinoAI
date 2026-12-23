@@ -84,6 +84,8 @@ namespace MonoDinoAI
         private static int nextCoinArcDelay = 95;
         private static int goldRushSpawnCounter = 0;
         private static int framesSinceLastDeath = 0;
+        private static int survivalFrames = 0;
+        private const float FramesToMaxSpeed = 12000f; // ~3.3 minutes at 60 FPS (10 -> 20)
 
         public static void Initialize(float screenWidth, float screenHeight, int? seed = null)
         {
@@ -127,6 +129,7 @@ namespace MonoDinoAI
             nextCoinArcDelay = rng.Next(60, 130);
             goldRushSpawnCounter = 0;
             framesSinceLastDeath = 0;
+            survivalFrames = 0;
 
             Player.Reset();
             UpdateState();
@@ -152,8 +155,10 @@ namespace MonoDinoAI
             if (GoldRushTimer > 0) GoldRushTimer--;
             if (MagnetTimer > 0) MagnetTimer--;
 
-            // Ramp base speed smoothly with score
-            BaseGameSpeed = Math.Min(MaxBaseSpeed, MinBaseSpeed + score * 0.04f);
+            // Ramp base speed very gradually with survival time (~3.3 min to reach max speed)
+            survivalFrames++;
+            float speedProgress = Math.Clamp(survivalFrames / FramesToMaxSpeed, 0f, 1f);
+            BaseGameSpeed = MinBaseSpeed + (MaxBaseSpeed - MinBaseSpeed) * speedProgress;
             float speed = EffectiveGameSpeed;
             float mult = ScoreMultiplier;
 
@@ -347,6 +352,7 @@ namespace MonoDinoAI
             framesSinceLastCoinArc = 0;
             nextCoinArcDelay = rng.Next(60, 130);
             goldRushSpawnCounter = 0;
+            survivalFrames = 0;
 
             IsGameOver = true;
             IsGameOverActual = true;
