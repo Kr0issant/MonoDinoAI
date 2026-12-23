@@ -16,19 +16,19 @@ SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 PROJECT_ROOT = os.path.dirname(SCRIPT_DIR)
 MODELS_DIR = os.path.join(SCRIPT_DIR, "models")
 
-ACTION_SIZE = 2  # 0: Do Nothing, 1: Jump
+ACTION_SIZE = 4  # 0: Run/Coast, 1: Jump/Double-Jump, 2: Duck/Fast-Fall, 3: Jetpack
 LEARNING_RATE = 0.0005
 DISCOUNT_FACTOR = 0.99
 
 MIN_EPSILON = 0.05
-DECAY_RATE = 0.9995
+DECAY_RATE = 0.9997
 DECAY_FREQUENCY = 10
 
 TRAIN_FREQUENCY = 16
-TARGET_UPDATE_FREQUENCY = 2000
+TARGET_UPDATE_FREQUENCY = 2500
 BATCH_SIZE = 128
-MIN_REPLAY_SIZE = 1000
-MAX_BUFFER_SIZE = 50000
+MIN_REPLAY_SIZE = 2000
+MAX_BUFFER_SIZE = 100000
 SAVE_FREQUENCY = 5000
 LOG_FREQUENCY = 2000
 BEST_AVG_WINDOW = 20
@@ -40,11 +40,11 @@ class DQN(nn.Module):
     def __init__(self, state_size: int = STATE_SIZE, action_size: int = ACTION_SIZE):
         super().__init__()
         self.net = nn.Sequential(
-            nn.Linear(state_size, 32),
+            nn.Linear(state_size, 128),
             nn.ReLU(),
-            nn.Linear(32, 16),
+            nn.Linear(128, 64),
             nn.ReLU(),
-            nn.Linear(16, action_size),
+            nn.Linear(64, action_size),
         )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
@@ -108,8 +108,10 @@ def train_step(
 
     current_q = q_model(states).gather(1, actions).squeeze(1)
     with torch.no_grad():
-        max_next_q = target_model(next_states).max(dim=1).values
-        target_q = rewards + DISCOUNT_FACTOR * max_next_q * (1.0 - dones)
+        # Double DQN: online network selects best next action, target network evaluates it
+        next_actions = q_model(next_states).argmax(dim=1, keepdim=True)
+        next_q = target_model(next_states).gather(1, next_actions).squeeze(1)
+        target_q = rewards + DISCOUNT_FACTOR * next_q * (1.0 - dones)
 
     loss = loss_fn(current_q, target_q)
 
@@ -317,7 +319,7 @@ def parse_args() -> argparse.Namespace:
     mode.add_argument("--infer", action="store_true", help="Run visual inference with best weights")
 
     parser.add_argument("--workers", type=int, default=10, help="Number of parallel headless workers (default: 10)")
-    parser.add_argument("--model", type=str, default="dummy_v2", help="Model name prefix (default: dummy_v2)")
+    parser.add_argument("--model", type=str, default="dino_v3", help="Model name prefix (default: dino_v3)")
     parser.add_argument("--weights", type=str, default=None, help="Explicit .pt weights path for --infer")
     parser.add_argument("--steps", type=int, default=None, help="Stop training after N total env steps")
     parser.add_argument("--fresh", action="store_true", help="Ignore existing checkpoint and train from scratch")

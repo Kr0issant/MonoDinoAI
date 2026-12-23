@@ -28,7 +28,7 @@ The project uses a game-agnostic, multi-process vectorized environment architect
 
 - **Training workflow:** Spawns $N$ headless `MonoDinoAI` worker processes (no window or GPU context) running at uncapped CPU speed, batched into a single PyTorch forward pass per tick.
 - **Inference workflow:** Spawns 1 regular 60 FPS visual `MonoDinoAI` window connected over the same shared-memory interface, running pure greedy inference ($\epsilon = 0$) with the best saved weights.
-- **Manual play:** Running `MonoDinoAI` directly without `--shm` launches a normal playable game (`Space` to jump, `F` for fullscreen, `Esc` to exit).
+- **Manual play:** Running `MonoDinoAI` directly without `--shm` launches a normal playable game (`Space`/`Up` = Jump & Double-Jump, `Down`/`S` = Duck / Fast-Fall / Drop through platform, `Shift`/`W` = Jetpack, `F` = fullscreen, `Esc` = exit).
 
 ---
 
@@ -113,7 +113,7 @@ Close the game window or press `Esc` / `Ctrl+C` to stop.
 | `--train` | *(default)* | Run parallel headless training workflow |
 | `--infer` | `false` | Run single-window visual inference workflow |
 | `--workers N` | `10` | Number of parallel headless game processes (training only) |
-| `--model NAME` | `dummy_v2` | Checkpoint filename prefix under `ai/models/` |
+| `--model NAME` | `dino_v3` | Checkpoint filename prefix under `ai/models/` |
 | `--weights PATH` | `None` | Explicit `.pt` file path for `--infer` |
 | `--steps N` | `None` | Stop training after `N` total environment steps (unlimited if omitted) |
 | `--fresh` | `false` | Ignore existing checkpoint and start training from scratch |
@@ -123,26 +123,42 @@ Close the game window or press `Esc` / `Ctrl+C` to stop.
 
 ## Environment Specification
 
-### Observation Space (`float32[6]`, normalized to `[0, 1]`)
-| Index | Feature | Normalization |
+### Observation Space (`float32[32]`, normalized to `[0, 1]`)
+| Indices | Group | Features |
 | :--- | :--- | :--- |
-| `0` | Distance to next obstacle (`PosX1`) | `clamp(PosX1 / (SpawnX + spawnWidthMin), 0, 1)` (`1.0` if none ahead) |
-| `1` | Next obstacle width | `clamp(Width / spawnWidthMax, 0, 1)` (`0.0` if none ahead) |
-| `2` | Next obstacle height | `clamp(Height / spawnHeightMax, 0, 1)` (`0.0` if none ahead) |
-| `3` | Player vertical velocity (`VelocityY`) | `clamp((VelocityY + 27) / 54, 0, 1)` |
-| `4` | Player height above ground | `clamp((PosY - GroundY) / 210, 0, 1)` |
-| `5` | Game speed | `clamp(gameSpeed / maxGameSpeed, 0, 1)` |
+| `0..6` | Player (7) | `posY`, `velY`, `isGrounded`, `isDucking`, `canDoubleJump`, `jetpackFuel`, `hasShield` |
+| `7..12` | Active Timers (6) | `invincibility`, `timeSlow`, `turbo`, `scoreMultiplier`, `goldRush`, `magnet` |
+| `13..16` | Next Obstacle (4) | `distX`, `bottomY` (ground vs. aerial), `width`, `height` |
+| `17..19` | Next Platform (3) | `distX`, `topY`, `width` |
+| `20..30` | Next Collectible (11) | `distX`, `posY` + 9 one-hot type flags (`Coin`, `JetpackFuel`, `Shield`, `Invincibility`, `TimeSlow`, `Turbo`, `ScoreMultiplier`, `GoldRush`, `Magnet`) |
+| `31` | World (1) | `effectiveGameSpeed` |
 
-### Action Space (`int32`, discrete)
-- `0` — Do nothing
-- `1` — Jump (effective when on the ground)
+### Action Space (`int32`, 4 discrete actions)
+- `0` — Run / Coast
+- `1` — Jump (ground, platform, or 1 mid-air Double-Jump)
+- `2` — Duck (on ground to slide under aerial hazards) / Fast-Fall (in air) / Drop through platform
+- `3` — Jetpack Thrust (when fuel `> 0`)
+
+### Obstacles, Platforms & Powerups
+- **Obstacles:** Ground blocks (red) and head-height aerial drones (purple).
+- **Elevated Platforms (green):** One-way ledges you can jump up through and land on.
+- **8 Powerups + Gold Coins:**
+  1. **Jetpack Fuel (`FUEL`)** — Refills temporary jetpack thrust fuel (+90 frames)
+  2. **Shield (`SHLD`)** — Absorbs 1 fatal collision
+  3. **Invincibility (`STAR`)** — 5s immunity; smashing obstacles awards `+0.5` bonus
+  4. **Time Slow (`SLOW`)** — 5s bullet-time (`0.55×` world speed)
+  5. **Turbo Surge (`FAST`)** — 4s `1.45×` world speed + `2×` score & reward
+  6. **Score Multiplier (`2X`)** — 6s `2×` score & reward (stacks with Turbo)
+  7. **Gold Rush (`GOLD`)** — 5s wave of golden coin arcs
+  8. **Coin Magnet (`MAG`)** — 6s auto-pull of nearby coins and powerups
 
 ### Rewards
-- `+0.01` per surviving frame
-- `+1.00` bonus when passing an obstacle
-- `-1.00` on collision (resets episode)
-- `-0.03` when initiating a jump from the ground (prevents unnecessary bunny-hopping)
-- `-0.005` when outputting Jump while airborne (discourages mid-air button mashing)
+- `+0.01 × mult` per surviving frame
+- `+1.00 × mult` bonus when passing an obstacle
+- `+0.50 × mult` when smashing an obstacle while Invincible (`+0.10` when Shield absorbs a hit)
+- `+0.25 × mult` per Gold Coin, `+0.35..0.45 × mult` per Powerup
+- `-1.00` on fatal collision (resets episode)
+- Small unmultiplied action penalties (`-0.02` jump, `-0.005` mid-air jump/jetpack, `-0.003` unnecessary duck) to discourage button mashing
 
 ---
 
@@ -153,27 +169,27 @@ This protocol is OS-independent and game-agnostic, and can be reused to connect 
 - **Backing file:** Created automatically in `/dev/shm` on Linux (RAM-backed tmpfs) or the OS temp directory (`tempfile.gettempdir()`) on Windows/macOS, mapped into RAM via `mmap`, and unlinked on clean shutdown.
 
 ### Memory Layout (Little-Endian)
-Total size: `16 + 64 * num_workers` bytes.
+Total size: `16 + 192 * num_workers` bytes.
 
 **Header (16 bytes, offset `0`):**
 | Offset | Type | Field | Notes |
 | :--- | :--- | :--- | :--- |
 | `0` | `uint32` | `magic` | `0x4D444149` (`"MDAI"`) |
-| `4` | `uint32` | `version` | `2` |
+| `4` | `uint32` | `version` | `3` |
 | `8` | `uint32` | `num_workers` | Number of worker slots ($N$) |
 | `12` | `int32` | `global_command` | `0 = RUN`, `1 = SHUTDOWN` |
 
-**Worker Slot $i$ (64 bytes, offset `16 + i * 64`, cache-line aligned):**
+**Worker Slot $i$ (192 bytes, offset `16 + i * 192`, cache-line aligned):**
 | Rel. Offset | Type | Field | Writer |
 | :--- | :--- | :--- | :--- |
-| `0..23` | `float32[6]` | `state` | Worker $i$ |
-| `24..27` | `float32` | `reward` | Worker $i$ |
-| `28` | `uint8` | `done` | Worker $i$ |
-| `29` | `uint8` | `has_transition` | Worker $i$ (`0` on reset, `1` on step) |
-| `30..31` | `uint8[2]` | padding | — |
-| `32..35` | `int32` | `action` | Python |
-| `36..39` | `int32` | `command` | Python (`0 = RUN`, `1 = SHUTDOWN`) |
-| `40..63` | `uint8[24]` | padding | — |
+| `0..127` | `float32[32]` | `state` | Worker $i$ |
+| `128..131` | `float32` | `reward` | Worker $i$ |
+| `132` | `uint8` | `done` | Worker $i$ |
+| `133` | `uint8` | `has_transition` | Worker $i$ (`0` on reset, `1` on step) |
+| `134..135` | `uint8[2]` | padding | — |
+| `136..139` | `int32` | `action` | Python |
+| `140..143` | `int32` | `command` | Python (`0 = RUN`, `1 = SHUTDOWN`) |
+| `144..191` | `uint8[48]` | padding | — |
 
 ### Synchronization Handshake
 Synchronization uses standard anonymous OS pipes (`stdin`/`stdout`, 1-byte doorbells) alongside the zero-copy `mmap` buffer—giving kernel-level wakeups, 0% idle CPU usage, and instant EOF detection if a worker exits, with zero OS-specific APIs:
